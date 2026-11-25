@@ -32,6 +32,12 @@ Freya's notes on it are kept. The job owns that tab and only appends to it.
 
 Creators: CREATOR_USER_IDS are left out of the Heat Report and get no voucher.
 
+Closed and blocked accounts leave the roster, so they drop off both tabs and the Heat
+Report and their rows go to the Roster archive. Closed: processing_data.closed_users
+(player closures only, logged from 2026-11-20). Blocked: user_ids on the "Blocked
+accounts" tab of the Sheet, because staff bans and closures leave no BigQuery trace
+(checked 2026-11-25). The list lives in the Sheet, not here, because this repo is public.
+
 Brands: user_fact_crm holds GOATbox and Hero Rips rows since 2026-11-10. Each brand has
 its own tab and its own tier config in BRANDS. GOATbox stays on the first tab; Hero Rips
 has a "Hero Rips" tab with the same columns plus goatbox_tier at the far right. A Hero
@@ -104,6 +110,9 @@ CREATOR_USER_IDS = {
 }
 
 ARCHIVE_TAB = "Roster archive"
+
+# Banned or staff-closed accounts, one user_id per row under a user_id header. Read only.
+BLOCKED_TAB = "Blocked accounts"
 
 # Gifts log tab, typed by hand by Freya. Read by header name, never written.
 GIFTS_TAB = "Gifts log"
@@ -280,6 +289,11 @@ WHERE crm.lifetime_purchases_usd >= __FLOOR__
   AND NOT EXISTS (
     SELECT 1 FROM `goatbox-prod.processing_data.internal_users` iu
     WHERE iu.user_id = crm.user_id
+  )
+  -- Accounts the player closed. Staff bans are not here: see the Blocked accounts tab.
+  AND NOT EXISTS (
+    SELECT 1 FROM `goatbox-prod.processing_data.closed_users` cu
+    WHERE cu.user_id = crm.user_id
   )
 )
 -- A tier can need more than the floor (Hero Rips Insider needs a recent purchase).
@@ -494,6 +508,24 @@ def parse_gift_date(value):
         except ValueError:
             continue
     return None
+
+
+def read_blocked_ids(spreadsheet):
+    """user_ids on the Blocked accounts tab. Raises if the tab exists but has no
+    user_id header, so a broken list stops the run instead of letting bans back in."""
+    try:
+        ws = spreadsheet.worksheet(BLOCKED_TAB)
+    except gspread.exceptions.WorksheetNotFound:
+        print(f"  WARNING: no '{BLOCKED_TAB}' tab, no blocked accounts removed", file=sys.stderr)
+        return set()
+    values = ws.get_all_values()
+    if not values:
+        return set()
+    header = [h.strip().lower() for h in values[0]]
+    if "user_id" not in header:
+        raise ValueError(f"'{BLOCKED_TAB}' tab has no user_id header")
+    i = header.index("user_id")
+    return {row[i].strip() for row in values[1:] if i < len(row) and row[i].strip()}
 
 
 def read_gifts_log(spreadsheet, today):
@@ -1121,11 +1153,21 @@ def main():
     try:
         tabs = {brand: read_tab(spreadsheet, brand) for brand in BRANDS}
         gift_totals, gift_rows = read_gifts_log(spreadsheet, today)
+        blocked_ids = read_blocked_ids(spreadsheet)
     except Exception as exc:
         msg = f"Sheet read failed, nothing written: {exc}"
         print(msg, file=sys.stderr)
         post_error(slack, msg)
         sys.exit(1)
+
+    # Blocked accounts leave the roster like any other dropout: off the tab and the Heat
+    # Report, row kept in the Roster archive.
+    print(f"  '{BLOCKED_TAB}': {len(blocked_ids)} user_ids")
+    for brand in BRANDS:
+        removed = [r["user_id"] for r in bq_rows[brand] if r["user_id"] in blocked_ids]
+        bq_rows[brand] = [r for r in bq_rows[brand] if r["user_id"] not in blocked_ids]
+        if removed:
+            print(f"  [{BRANDS[brand]['label']}] blocked, left off the roster: {', '.join(removed)}")
 
     gb_tab, hr_tab = tabs["goatbox"], tabs["herorips"]
     for brand, tab in tabs.items():
