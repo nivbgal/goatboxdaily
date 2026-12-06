@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '0 5 * * *'   # 5:00 AM UTC every day — covers full previous calendar day
   workflow_dispatch:       # lets you trigger it manually from GitHub too
+    inputs:
+      hrp_only:
+        description: 'Post only the HeroRips report (skip GOATbox)'
+        type: boolean
+        default: false
 
 jobs:
   report:
@@ -25,6 +30,7 @@ jobs:
         run: echo '${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}' > /tmp/gcp-key.json
 
       - name: Run daily report
+        if: ${{ !inputs.hrp_only }}
         env:
           GOOGLE_APPLICATION_CREDENTIALS: /tmp/gcp-key.json
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

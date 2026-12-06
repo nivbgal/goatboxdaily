@@ -12,6 +12,11 @@ Definitions
 - Packs per payer: packs opened (boxes_opened_count) by paying users, divided by them.
 - Retention: Quentin's definition, as in the GBX report. Registered in a Mon-Sun UTC
   week; week 0 = active on days 1-6 after registering, week 1 = 7-13, week 2 = 14-20.
+- Returning players and payers (Niv, 2026-12-06): yesterday's logged-in users split into
+  new (registered that day) and returning (registered earlier), returning by days since
+  signup, past payers (first purchase before the day) who logged in and who bought again,
+  revenue from them, first purchases by new vs returning players, and payers with 2+
+  purchases that day. Same 7d average as the rest of the post (the 6 days before).
 - CAC: not available until HRP ad spend reaches BigQuery. Only the GOATbox Meta account
   is synced and processing_data.ad_account_brand is empty.
 """
@@ -205,6 +210,54 @@ try:
         FROM p LEFT JOIN packs USING (user_id)
     """)[0]
 
+    # Returning players and payers, one row per day of the trend window (Niv, 2026-12-06).
+    returning = q(f"""
+        WITH spine AS (
+          SELECT d FROM UNNEST(GENERATE_DATE_ARRAY(
+            DATE_SUB(DATE 'DATE_FILTER', INTERVAL {TREND_DAYS - 1} DAY), DATE 'DATE_FILTER')) d
+        ),
+        reg AS (
+          SELECT user_id, DATE(MIN(event_timestamp)) rd FROM `{PROJECT}.flat_registration_events`
+          WHERE {not_internal()} GROUP BY 1
+        ),
+        pur AS (
+          SELECT user_id, DATE(event_timestamp) d, COUNT(*) n, SUM(amount_usd) usd
+          FROM `{PROJECT}.flat_purchase_events`
+          WHERE DATE(event_timestamp) <= DATE 'DATE_FILTER' AND {not_internal()} GROUP BY 1, 2
+        ),
+        firstp AS (SELECT user_id, MIN(d) fd FROM pur GROUP BY 1),
+        act AS (
+          SELECT DISTINCT user_id, DATE(event_timestamp) d FROM `{PROJECT}.flat_login_events`
+          WHERE {WINDOW} AND user_id IS NOT NULL AND {not_internal()}
+        ),
+        day_act AS (
+          SELECT a.d, COUNT(*) dau, COUNTIF(r.rd = a.d) new_act,
+                 COUNTIF(DATE_DIFF(a.d, r.rd, DAY) BETWEEN 1 AND 6) ra1,
+                 COUNTIF(DATE_DIFF(a.d, r.rd, DAY) BETWEEN 7 AND 13) ra7,
+                 COUNTIF(DATE_DIFF(a.d, r.rd, DAY) >= 14) ra14,
+                 COUNTIF(f.fd < a.d) pp_back
+          FROM act a LEFT JOIN reg r USING (user_id) LEFT JOIN firstp f USING (user_id) GROUP BY 1
+        ),
+        day_pur AS (
+          SELECT p.d, COUNT(*) payers, ROUND(SUM(p.usd), 2) gross,
+                 COUNTIF(f.fd < p.d) rep_payers, ROUND(SUM(IF(f.fd < p.d, p.usd, 0)), 2) rep_usd,
+                 COUNTIF(f.fd = p.d AND r.rd = p.d) ftp_new,
+                 COUNTIF(f.fd = p.d AND (r.rd < p.d OR r.rd IS NULL)) ftp_ret,
+                 COUNTIF(p.n >= 2) multi
+          FROM pur p JOIN firstp f USING (user_id) LEFT JOIN reg r USING (user_id)
+          WHERE p.d >= DATE_SUB(DATE 'DATE_FILTER', INTERVAL {TREND_DAYS - 1} DAY) GROUP BY 1
+        ),
+        base AS (SELECT s.d, COUNTIF(f.fd < s.d) pp_base FROM spine s CROSS JOIN firstp f GROUP BY 1)
+        SELECT spine.d AS day,
+               IFNULL(dau, 0) dau, IFNULL(new_act, 0) new_act, IFNULL(ra1, 0) ra1, IFNULL(ra7, 0) ra7,
+               IFNULL(ra14, 0) ra14, IFNULL(pp_back, 0) pp_back, IFNULL(pp_base, 0) pp_base,
+               IFNULL(payers, 0) payers, IFNULL(gross, 0) gross, IFNULL(rep_payers, 0) rep_payers,
+               IFNULL(rep_usd, 0) rep_usd, IFNULL(ftp_new, 0) ftp_new, IFNULL(ftp_ret, 0) ftp_ret,
+               IFNULL(multi, 0) multi
+        FROM spine LEFT JOIN day_act USING (d) LEFT JOIN day_pur USING (d) LEFT JOIN base USING (d)
+        ORDER BY day
+    """)
+
     by_product = q(f"""
         SELECT product_slug, COUNT(*) txns, COUNT(DISTINCT user_id) payers, ROUND(SUM(amount_usd), 2) rev
         FROM `{PROJECT}.flat_purchase_events`
@@ -313,6 +366,37 @@ lines.append(f"• *Lifetime* · {usd(lt_net)} net from {plural(lt_payers, 'paye
              f"{usd(lt_net / lt_payers) if lt_payers else 'n/a'} LTV per payer")
 lines.append(f"• *Packs opened* · {int(today['packs']):,} by {plural(int(today['openers']), 'user')} yesterday"
              f"{delta(int(today['packs']), avg('packs'))}")
+
+# Returning players and payers
+def returning_lines(rows):
+    """Slack lines for the returning block. rows: the returning query, oldest day first, report day last."""
+    t, pr = rows[-1], rows[:-1]
+    g = lambda r, k: float(r[k] or 0)
+    s = lambda k: sum(g(r, k) for r in pr)
+    p1 = lambda n, d: f"{n / d * 100:.1f}%" if d else "n/a"  # one decimal: small rates sit close together
+    def rate(n, d, pn, pd, what):
+        # "x% (n of d)", then the prior days as sum over sum
+        out = f"*{p1(n, d)}* ({int(n):,} of {int(d):,}) {what}"
+        return out + (f" (7d {p1(pn, pd)})" if pd else "")
+    dau, new = g(t, "dau"), g(t, "new_act")
+    ret = dau - new
+    p_dau, p_new = s("dau"), s("new_act")
+    back, base = g(t, "pp_back"), g(t, "pp_base")
+    ret_np, p_ret_np = ret - back, (p_dau - p_new) - s("pp_back")
+    out = ["", "*Returning Players and Payers* · yesterday, returning = registered before the day", ""]
+    out.append(f"• *Returning players* · {rate(ret, dau, p_dau - p_new, p_dau, 'of DAU')} · "
+               f"{int(new):,} new{delta(new, s('new_act') / len(pr) if pr else 0)}")
+    out.append(f"• *Returning by days since signup* · 1-6d {int(g(t, 'ra1'))} · 7-13d {int(g(t, 'ra7'))} · "
+               f"14d+ {int(g(t, 'ra14'))}")
+    out.append(f"• *Past payers who came back* · {rate(back, base, s('pp_back'), s('pp_base'), 'of past payers')}")
+    out.append(f"• *Past payers who bought again* · {rate(g(t, 'rep_payers'), back, s('rep_payers'), s('pp_back'), 'of those back')} · "
+               f"{usd(g(t, 'rep_usd'))}, {p1(g(t, 'rep_usd'), g(t, 'gross'))} of gross (7d {p1(s('rep_usd'), s('gross'))})")
+    out.append(f"• *First purchase, returning never-payers* · {rate(g(t, 'ftp_ret'), ret_np, s('ftp_ret'), p_ret_np, 'converted')}")
+    out.append(f"• *First purchase, new registrants* · {rate(g(t, 'ftp_new'), new, s('ftp_new'), p_new, 'converted')}")
+    out.append(f"• *Bought 2+ times yesterday* · {rate(g(t, 'multi'), g(t, 'payers'), s('multi'), s('payers'), 'of payers')}")
+    return out
+
+lines += returning_lines(returning)
 
 # Retention
 def ret(row, n, payers_only):
