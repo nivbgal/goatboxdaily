@@ -6,6 +6,11 @@ CAC, W0/W1/W2, APD and packs per payer.
 
 Definitions
 - Net revenue: completed purchases minus settled USD refunds, same as the GBX report.
+- Gross to net (Niv, 2026-12-07): gross = completed purchases that day; refunds = USD refunds
+  that settled that day, whatever day the refunded purchase was made, so net can go below zero.
+  The line names the refund count, users, original purchase dates, and any amount refunded
+  above the original purchase (card and Google Pay refunds include a fee on top).
+- ARPPU: gross / payers for the day. Refunds belong to earlier days' payers, so they are left out.
 - CVR: payers / DAU for the day; registration to payer conversion lives in the funnel.
 - APD (average purchase days): distinct UTC days with a purchase, averaged over every
   HRP payer up to the report date.
@@ -140,6 +145,21 @@ try:
         LEFT JOIN pur USING (d) LEFT JOIN ref USING (d) LEFT JOIN dau USING (d)
         LEFT JOIN reg USING (d) LEFT JOIN packs USING (d) LEFT JOIN payer_packs USING (d)
         ORDER BY day
+    """)
+
+    # Refunds that settled on the report day, matched to the purchase they reverse (Niv, 2026-12-07).
+    # payment_id and purchase_id are ULIDs minted together, so their first 8 characters match.
+    refunds = q(f"""
+        WITH r AS (
+          SELECT refund_id, ANY_VALUE(user_id) user_id, ANY_VALUE(payment_id) payment_id, ANY_VALUE(amount) amount
+          FROM `{PROJECT}.flat_payment_refunded`
+          WHERE DATE(event_timestamp) = DATE 'DATE_FILTER' AND status = 'succeeded' AND currency = 'USD'
+            AND {not_internal()}
+          GROUP BY 1
+        )
+        SELECT r.refund_id, r.user_id, r.amount, p.amount_usd orig_usd, DATE(p.event_timestamp) orig_day
+        FROM r LEFT JOIN `{PROJECT}.flat_purchase_events` p
+          ON p.user_id = r.user_id AND SUBSTR(p.purchase_id, 1, 8) = SUBSTR(r.payment_id, 1, 8)
     """)
 
     # Onboarding funnel by registration cohort. A step counts if reached by end of DATE.
@@ -317,13 +337,30 @@ def avg(key):
     return sum(float(r[key]) for r in prior) / len(prior) if prior else 0.0
 
 net, payers, txns, dau = float(today["net"]), int(today["payers"]), int(today["txns"]), int(today["dau"])
-arppu_7d = sum(float(r["net"]) for r in trend) / max(1, sum(int(r["payers"]) for r in trend))
+gross, ref_usd = float(today["gross"]), float(today["refunds"])
+arppu_7d = sum(float(r["gross"]) for r in trend) / max(1, sum(int(r["payers"]) for r in trend))
+
+def gross_to_net():
+    """One line: gross, what came off it, and net."""
+    if not ref_usd:
+        return f"*Gross to net* · {usd(gross)} gross · no refunds settled · {usd(net)} net"
+    users = len({r["user_id"] for r in refunds})
+    days = sorted({r["orig_day"] for r in refunds if r["orig_day"]})
+    fmt = lambda d: d.strftime("%b %-d")
+    when = ("" if not days else f", for purchases made {fmt(days[0])}" if len(days) == 1
+            else f", for purchases made {fmt(days[0])} to {fmt(days[-1])}")
+    matched = [r for r in refunds if r["orig_usd"] is not None]
+    extra = sum(float(r["amount"]) - float(r["orig_usd"]) for r in matched)
+    extra_txt = f", incl. {usd(extra)} above the original purchase amounts" if extra >= 0.01 else ""
+    return (f"*Gross to net* · {usd(gross)} gross − {usd(ref_usd)} refunds "
+            f"({plural(len(refunds), 'refund')} to {plural(users, 'user')}{when}{extra_txt}) = *{usd(net)}* net")
 
 lines = [
     f"\U0001f9b8 *HeroRips Daily Report — {DATE}*",
     "",
     f"*{usd(net)}* net revenue{delta(net, avg('net'))}  ·  *{txns}* txns  ·  *{payers}* payers{delta(payers, avg('payers'))}",
-    f"*{usd(net / payers) if payers else 'n/a'}* ARPPU (7d {usd(arppu_7d)})  ·  "
+    gross_to_net(),
+    f"*{usd(gross / payers) if payers else 'n/a'}* ARPPU, gross (7d {usd(arppu_7d)})  ·  "
     f"*{pct(payers, dau)}* CVR (payers / DAU)  ·  *{dau}* DAU{delta(dau, avg('dau'))}",
     f"*CAC* · n/a, HRP ad spend isn't connected to BigQuery yet",
 ]
