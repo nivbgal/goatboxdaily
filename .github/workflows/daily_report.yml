@@ -1,10 +1,10 @@
 name: Daily Goatbox Report
-# auto = the daily post (GitHub cron or the Mac launchd trigger). Only the first auto run of a UTC day posts.
+# auto = the daily post (GitHub cron or the Windows PC task). Only the first auto run of a UTC day posts.
 run-name: daily ${{ github.event_name == 'schedule' && 'auto' || inputs.source || 'manual' }}
 
 on:
   schedule:
-    - cron: '0 5 * * *'   # backup only: GitHub often starts this hours late. Primary trigger is the Mac launchd job at 05:00 UTC.
+    - cron: '0 5 * * *'   # backup only: GitHub often starts this hours late. Primary trigger: Task Scheduler "GoatboxDailyReportTrigger" on Niv's Windows PC, 05:00 UTC.
   workflow_dispatch:       # lets you trigger it manually from GitHub too
     inputs:
       source:
