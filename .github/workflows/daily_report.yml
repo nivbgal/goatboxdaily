@@ -1,12 +1,47 @@
 name: Daily Goatbox Report
+# auto = the daily post (GitHub cron or the Windows PC task). Only the first auto run of a UTC day posts.
+run-name: daily ${{ github.event_name == 'schedule' && 'auto' || inputs.source || 'manual' }}
 
 on:
   schedule:
-    - cron: '0 5 * * *'   # 5:00 AM UTC every day — covers full previous calendar day
+    - cron: '0 5 * * *'   # backup only: GitHub often starts this hours late. Primary trigger: Task Scheduler "GoatboxDailyReportTrigger" on Niv's Windows PC, 05:00 UTC.
   workflow_dispatch:       # lets you trigger it manually from GitHub too
+    inputs:
+      source:
+        description: 'auto = daily trigger (skips if already posted today), manual = always run'
+        type: choice
+        options: [manual, auto]
+        default: manual
+      hrp_only:
+        description: 'Post only the HeroRips report (skip GOATbox)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_AUTO: ${{ github.event_name == 'schedule' || inputs.source == 'auto' }}
+        run: |
+          if [ "$IS_AUTO" != "true" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          today=$(date -u +%F)
+          n=$(gh api "repos/${{ github.repository }}/actions/workflows/daily_report.yml/runs?created=$today&per_page=100" \
+            --jq "[.workflow_runs[] | select(.id < ${{ github.run_id }} and .display_title == \"daily auto\" and (.conclusion == \"success\" or .status != \"completed\"))] | length")
+          echo "earlier auto runs today: $n"
+          if [ "$n" = "0" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; else echo "go=false" >> "$GITHUB_OUTPUT"; fi
+
   report:
+    needs: guard
+    if: ${{ needs.guard.outputs.go == 'true' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -25,6 +60,7 @@ jobs:
         run: echo '${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}' > /tmp/gcp-key.json
 
       - name: Run daily report
+        if: ${{ !inputs.hrp_only }}
         env:
           GOOGLE_APPLICATION_CREDENTIALS: /tmp/gcp-key.json
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

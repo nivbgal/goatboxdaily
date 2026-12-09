@@ -6,12 +6,22 @@ CAC, W0/W1/W2, APD and packs per payer.
 
 Definitions
 - Net revenue: completed purchases minus settled USD refunds, same as the GBX report.
+- Gross to net (Niv, 2026-12-07): gross = completed purchases that day; refunds = USD refunds
+  that settled that day, whatever day the refunded purchase was made, so net can go below zero.
+  The line names the refund count, users, original purchase dates, and any amount refunded
+  above the original purchase (card and Google Pay refunds include a fee on top).
+- ARPPU: gross / payers for the day. Refunds belong to earlier days' payers, so they are left out.
 - CVR: payers / DAU for the day; registration to payer conversion lives in the funnel.
 - APD (average purchase days): distinct UTC days with a purchase, averaged over every
   HRP payer up to the report date.
 - Packs per payer: packs opened (boxes_opened_count) by paying users, divided by them.
 - Retention: Quentin's definition, as in the GBX report. Registered in a Mon-Sun UTC
   week; week 0 = active on days 1-6 after registering, week 1 = 7-13, week 2 = 14-20.
+- Returning players and payers (Niv, 2026-12-06): yesterday's logged-in users split into
+  new (registered that day) and returning (registered earlier), returning by days since
+  signup, past payers (first purchase before the day) who logged in and who bought again,
+  revenue from them, first purchases by new vs returning players, and payers with 2+
+  purchases that day. Same 7d average as the rest of the post (the 6 days before).
 - CAC: not available until HRP ad spend reaches BigQuery. Only the GOATbox Meta account
   is synced and processing_data.ad_account_brand is empty.
 """
@@ -137,6 +147,21 @@ try:
         ORDER BY day
     """)
 
+    # Refunds that settled on the report day, matched to the purchase they reverse (Niv, 2026-12-07).
+    # payment_id and purchase_id are ULIDs minted together, so their first 8 characters match.
+    refunds = q(f"""
+        WITH r AS (
+          SELECT refund_id, ANY_VALUE(user_id) user_id, ANY_VALUE(payment_id) payment_id, ANY_VALUE(amount) amount
+          FROM `{PROJECT}.flat_payment_refunded`
+          WHERE DATE(event_timestamp) = DATE 'DATE_FILTER' AND status = 'succeeded' AND currency = 'USD'
+            AND {not_internal()}
+          GROUP BY 1
+        )
+        SELECT r.refund_id, r.user_id, r.amount, p.amount_usd orig_usd, DATE(p.event_timestamp) orig_day
+        FROM r LEFT JOIN `{PROJECT}.flat_purchase_events` p
+          ON p.user_id = r.user_id AND SUBSTR(p.purchase_id, 1, 8) = SUBSTR(r.payment_id, 1, 8)
+    """)
+
     # Onboarding funnel by registration cohort. A step counts if reached by end of DATE.
     funnel = q(f"""
         WITH reg AS (
@@ -205,6 +230,54 @@ try:
         FROM p LEFT JOIN packs USING (user_id)
     """)[0]
 
+    # Returning players and payers, one row per day of the trend window (Niv, 2026-12-06).
+    returning = q(f"""
+        WITH spine AS (
+          SELECT d FROM UNNEST(GENERATE_DATE_ARRAY(
+            DATE_SUB(DATE 'DATE_FILTER', INTERVAL {TREND_DAYS - 1} DAY), DATE 'DATE_FILTER')) d
+        ),
+        reg AS (
+          SELECT user_id, DATE(MIN(event_timestamp)) rd FROM `{PROJECT}.flat_registration_events`
+          WHERE {not_internal()} GROUP BY 1
+        ),
+        pur AS (
+          SELECT user_id, DATE(event_timestamp) d, COUNT(*) n, SUM(amount_usd) usd
+          FROM `{PROJECT}.flat_purchase_events`
+          WHERE DATE(event_timestamp) <= DATE 'DATE_FILTER' AND {not_internal()} GROUP BY 1, 2
+        ),
+        firstp AS (SELECT user_id, MIN(d) fd FROM pur GROUP BY 1),
+        act AS (
+          SELECT DISTINCT user_id, DATE(event_timestamp) d FROM `{PROJECT}.flat_login_events`
+          WHERE {WINDOW} AND user_id IS NOT NULL AND {not_internal()}
+        ),
+        day_act AS (
+          SELECT a.d, COUNT(*) dau, COUNTIF(r.rd = a.d) new_act,
+                 COUNTIF(DATE_DIFF(a.d, r.rd, DAY) BETWEEN 1 AND 6) ra1,
+                 COUNTIF(DATE_DIFF(a.d, r.rd, DAY) BETWEEN 7 AND 13) ra7,
+                 COUNTIF(DATE_DIFF(a.d, r.rd, DAY) >= 14) ra14,
+                 COUNTIF(f.fd < a.d) pp_back
+          FROM act a LEFT JOIN reg r USING (user_id) LEFT JOIN firstp f USING (user_id) GROUP BY 1
+        ),
+        day_pur AS (
+          SELECT p.d, COUNT(*) payers, ROUND(SUM(p.usd), 2) gross,
+                 COUNTIF(f.fd < p.d) rep_payers, ROUND(SUM(IF(f.fd < p.d, p.usd, 0)), 2) rep_usd,
+                 COUNTIF(f.fd = p.d AND r.rd = p.d) ftp_new,
+                 COUNTIF(f.fd = p.d AND (r.rd < p.d OR r.rd IS NULL)) ftp_ret,
+                 COUNTIF(p.n >= 2) multi
+          FROM pur p JOIN firstp f USING (user_id) LEFT JOIN reg r USING (user_id)
+          WHERE p.d >= DATE_SUB(DATE 'DATE_FILTER', INTERVAL {TREND_DAYS - 1} DAY) GROUP BY 1
+        ),
+        base AS (SELECT s.d, COUNTIF(f.fd < s.d) pp_base FROM spine s CROSS JOIN firstp f GROUP BY 1)
+        SELECT spine.d AS day,
+               IFNULL(dau, 0) dau, IFNULL(new_act, 0) new_act, IFNULL(ra1, 0) ra1, IFNULL(ra7, 0) ra7,
+               IFNULL(ra14, 0) ra14, IFNULL(pp_back, 0) pp_back, IFNULL(pp_base, 0) pp_base,
+               IFNULL(payers, 0) payers, IFNULL(gross, 0) gross, IFNULL(rep_payers, 0) rep_payers,
+               IFNULL(rep_usd, 0) rep_usd, IFNULL(ftp_new, 0) ftp_new, IFNULL(ftp_ret, 0) ftp_ret,
+               IFNULL(multi, 0) multi
+        FROM spine LEFT JOIN day_act USING (d) LEFT JOIN day_pur USING (d) LEFT JOIN base USING (d)
+        ORDER BY day
+    """)
+
     by_product = q(f"""
         SELECT product_slug, COUNT(*) txns, COUNT(DISTINCT user_id) payers, ROUND(SUM(amount_usd), 2) rev
         FROM `{PROJECT}.flat_purchase_events`
@@ -264,13 +337,30 @@ def avg(key):
     return sum(float(r[key]) for r in prior) / len(prior) if prior else 0.0
 
 net, payers, txns, dau = float(today["net"]), int(today["payers"]), int(today["txns"]), int(today["dau"])
-arppu_7d = sum(float(r["net"]) for r in trend) / max(1, sum(int(r["payers"]) for r in trend))
+gross, ref_usd = float(today["gross"]), float(today["refunds"])
+arppu_7d = sum(float(r["gross"]) for r in trend) / max(1, sum(int(r["payers"]) for r in trend))
+
+def gross_to_net():
+    """One line: gross, what came off it, and net."""
+    if not ref_usd:
+        return f"*Gross to net* · {usd(gross)} gross · no refunds settled · {usd(net)} net"
+    users = len({r["user_id"] for r in refunds})
+    days = sorted({r["orig_day"] for r in refunds if r["orig_day"]})
+    fmt = lambda d: d.strftime("%b %-d")
+    when = ("" if not days else f", for purchases made {fmt(days[0])}" if len(days) == 1
+            else f", for purchases made {fmt(days[0])} to {fmt(days[-1])}")
+    matched = [r for r in refunds if r["orig_usd"] is not None]
+    extra = sum(float(r["amount"]) - float(r["orig_usd"]) for r in matched)
+    extra_txt = f", incl. {usd(extra)} above the original purchase amounts" if extra >= 0.01 else ""
+    return (f"*Gross to net* · {usd(gross)} gross − {usd(ref_usd)} refunds "
+            f"({plural(len(refunds), 'refund')} to {plural(users, 'user')}{when}{extra_txt}) = *{usd(net)}* net")
 
 lines = [
     f"\U0001f9b8 *HeroRips Daily Report — {DATE}*",
     "",
     f"*{usd(net)}* net revenue{delta(net, avg('net'))}  ·  *{txns}* txns  ·  *{payers}* payers{delta(payers, avg('payers'))}",
-    f"*{usd(net / payers) if payers else 'n/a'}* ARPPU (7d {usd(arppu_7d)})  ·  "
+    gross_to_net(),
+    f"*{usd(gross / payers) if payers else 'n/a'}* ARPPU, gross (7d {usd(arppu_7d)})  ·  "
     f"*{pct(payers, dau)}* CVR (payers / DAU)  ·  *{dau}* DAU{delta(dau, avg('dau'))}",
     f"*CAC* · n/a, HRP ad spend isn't connected to BigQuery yet",
 ]
@@ -313,6 +403,37 @@ lines.append(f"• *Lifetime* · {usd(lt_net)} net from {plural(lt_payers, 'paye
              f"{usd(lt_net / lt_payers) if lt_payers else 'n/a'} LTV per payer")
 lines.append(f"• *Packs opened* · {int(today['packs']):,} by {plural(int(today['openers']), 'user')} yesterday"
              f"{delta(int(today['packs']), avg('packs'))}")
+
+# Returning players and payers
+def returning_lines(rows):
+    """Slack lines for the returning block. rows: the returning query, oldest day first, report day last."""
+    t, pr = rows[-1], rows[:-1]
+    g = lambda r, k: float(r[k] or 0)
+    s = lambda k: sum(g(r, k) for r in pr)
+    p1 = lambda n, d: f"{n / d * 100:.1f}%" if d else "n/a"  # one decimal: small rates sit close together
+    def rate(n, d, pn, pd, what):
+        # "x% (n of d)", then the prior days as sum over sum
+        out = f"*{p1(n, d)}* ({int(n):,} of {int(d):,}) {what}"
+        return out + (f" (7d {p1(pn, pd)})" if pd else "")
+    dau, new = g(t, "dau"), g(t, "new_act")
+    ret = dau - new
+    p_dau, p_new = s("dau"), s("new_act")
+    back, base = g(t, "pp_back"), g(t, "pp_base")
+    ret_np, p_ret_np = ret - back, (p_dau - p_new) - s("pp_back")
+    out = ["", "*Returning Players and Payers* · yesterday, returning = registered before the day", ""]
+    out.append(f"• *Returning players* · {rate(ret, dau, p_dau - p_new, p_dau, 'of DAU')} · "
+               f"{int(new):,} new{delta(new, s('new_act') / len(pr) if pr else 0)}")
+    out.append(f"• *Returning by days since signup* · 1-6d {int(g(t, 'ra1'))} · 7-13d {int(g(t, 'ra7'))} · "
+               f"14d+ {int(g(t, 'ra14'))}")
+    out.append(f"• *Past payers who came back* · {rate(back, base, s('pp_back'), s('pp_base'), 'of past payers')}")
+    out.append(f"• *Past payers who bought again* · {rate(g(t, 'rep_payers'), back, s('rep_payers'), s('pp_back'), 'of those back')} · "
+               f"{usd(g(t, 'rep_usd'))}, {p1(g(t, 'rep_usd'), g(t, 'gross'))} of gross (7d {p1(s('rep_usd'), s('gross'))})")
+    out.append(f"• *First purchase, returning never-payers* · {rate(g(t, 'ftp_ret'), ret_np, s('ftp_ret'), p_ret_np, 'converted')}")
+    out.append(f"• *First purchase, new registrants* · {rate(g(t, 'ftp_new'), new, s('ftp_new'), p_new, 'converted')}")
+    out.append(f"• *Bought 2+ times yesterday* · {rate(g(t, 'multi'), g(t, 'payers'), s('multi'), s('payers'), 'of payers')}")
+    return out
+
+lines += returning_lines(returning)
 
 # Retention
 def ret(row, n, payers_only):
