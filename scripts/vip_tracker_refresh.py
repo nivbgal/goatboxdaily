@@ -32,11 +32,14 @@ Freya's notes on it are kept. The job owns that tab and only appends to it.
 
 Creators: CREATOR_USER_IDS are left out of the Heat Report and get no voucher.
 
-Closed and blocked accounts leave the roster, so they drop off both tabs and the Heat
-Report and their rows go to the Roster archive. Closed: processing_data.closed_users
-(player closures only, logged from 2026-11-20). Blocked: user_ids on the "Blocked
-accounts" tab of the Sheet, because staff bans and closures leave no BigQuery trace
-(checked 2026-11-25). The list lives in the Sheet, not here, because this repo is public.
+Do not contact (Niv, 2026-12-17): do_not_contact reads "YES - ..." for a closed, deleted
+or blocked account and is blank for everyone else. The job rebuilds it every run. A
+flagged row stays on its tab with Freya's notes, sorted last and shaded red, and is left
+out of the Heat Report, vouchers and email fill. A flagged account that is not on the tab
+is not added. Sources: processing_data.closed_users (closures since 2026-11-20), the
+"Blocked accounts" tab of the Sheet, and first_name DELETED. Staff blocks and older
+deletions have no BigQuery trace (checked 2026-12-17); a daily backoffice check adds them
+to the tab. The list lives in the Sheet, not here, because this repo is public.
 
 Brands: user_fact_crm holds GOATbox and Hero Rips rows since 2026-11-10. Each brand has
 its own tab and its own tier config in BRANDS. GOATbox stays on the first tab; Hero Rips
@@ -111,8 +114,10 @@ CREATOR_USER_IDS = {
 
 ARCHIVE_TAB = "Roster archive"
 
-# Banned or staff-closed accounts, one user_id per row under a user_id header. Read only.
+# Blocked or closed accounts, one user_id per row under a user_id header, with an optional
+# reason. Read only.
 BLOCKED_TAB = "Blocked accounts"
+DNC_COL = "do_not_contact"
 
 # Gifts log tab, typed by hand by Freya. Read by header name, never written.
 GIFTS_TAB = "Gifts log"
@@ -164,6 +169,7 @@ COLUMNS = [
     "previous_tier", "tier_changed_at",
     # Appended last, where Freya first put them, so none of her columns move.
     "gifts_total_usd", "gifts_last_30_days_usd",
+    DNC_COL,
 ]
 
 # Hero Rips tab only: the tier of the same person's GOATbox account, matched by email.
@@ -250,6 +256,7 @@ SELECT
     crm.country
   ) AS country,
   crm.favorite_box_category,
+  cu.closed_by,
   -- Purchases minus refunds over the last 30 days (rolling from now), the base for
   -- the 10%-of-30-day-spend voucher rule. Can go below 0 when a refund in the window
   -- is for an older purchase. Not user_fact_crm.d30_purchases_usd, which is the
@@ -273,6 +280,13 @@ LEFT JOIN (
   GROUP BY user_id
 ) r30 ON r30.user_id = crm.user_id
 LEFT JOIN vip_activity va ON va.user_id = crm.user_id
+-- Closed accounts are flagged do_not_contact. Staff blocks are not here: see the
+-- Blocked accounts tab.
+LEFT JOIN (
+  SELECT user_id, ANY_VALUE(COALESCE(closed_by, 'unknown')) AS closed_by
+  FROM `goatbox-prod.processing_data.closed_users`
+  GROUP BY user_id
+) cu ON cu.user_id = crm.user_id
 LEFT JOIN (
   SELECT
     o.user_id,
@@ -289,11 +303,6 @@ WHERE crm.lifetime_purchases_usd >= __FLOOR__
   AND NOT EXISTS (
     SELECT 1 FROM `goatbox-prod.processing_data.internal_users` iu
     WHERE iu.user_id = crm.user_id
-  )
-  -- Accounts the player closed. Staff bans are not here: see the Blocked accounts tab.
-  AND NOT EXISTS (
-    SELECT 1 FROM `goatbox-prod.processing_data.closed_users` cu
-    WHERE cu.user_id = crm.user_id
   )
 )
 -- A tier can need more than the floor (Hero Rips Insider needs a recent purchase).
@@ -446,8 +455,25 @@ def is_creator(row):
     return str(row.get("user_id", "")).strip() in CREATOR_USER_IDS
 
 
+def is_flagged(row):
+    return bool(str(row.get(DNC_COL, "") or "").strip())
+
+
 def excluded_from_report(row):
-    return is_deleted(row) or is_creator(row)
+    return is_deleted(row) or is_creator(row) or is_flagged(row)
+
+
+def do_not_contact(uid, closed_by, blocked, first_name):
+    """The do_not_contact cell: "" when the account is fine to contact."""
+    if uid in blocked:
+        reason = blocked[uid].lower()
+        closed = reason.startswith(("deleted", "closed", "permanently closed"))
+        return "YES - account closed" if closed else "YES - account blocked"
+    if closed_by:
+        return "YES - account closed"
+    if str(first_name or "").strip().upper() == "DELETED":
+        return "YES - account deleted"
+    return ""
 
 
 def col_letter(n):
@@ -510,22 +536,19 @@ def parse_gift_date(value):
     return None
 
 
-def read_blocked_ids(spreadsheet):
-    """user_ids on the Blocked accounts tab. Raises if the tab exists but has no
-    user_id header, so a broken list stops the run instead of letting bans back in."""
-    try:
-        ws = spreadsheet.worksheet(BLOCKED_TAB)
-    except gspread.exceptions.WorksheetNotFound:
-        print(f"  WARNING: no '{BLOCKED_TAB}' tab, no blocked accounts removed", file=sys.stderr)
-        return set()
-    values = ws.get_all_values()
-    if not values:
-        return set()
-    header = [h.strip().lower() for h in values[0]]
+def read_blocked(spreadsheet):
+    """{user_id: reason} from the Blocked accounts tab. Raises if the tab is missing or has
+    no user_id header, so a broken list stops the run instead of clearing every flag."""
+    values = spreadsheet.worksheet(BLOCKED_TAB).get_all_values()
+    header = [h.strip().lower() for h in values[0]] if values else []
     if "user_id" not in header:
         raise ValueError(f"'{BLOCKED_TAB}' tab has no user_id header")
     i = header.index("user_id")
-    return {row[i].strip() for row in values[1:] if i < len(row) and row[i].strip()}
+    j = header.index("reason") if "reason" in header else None
+    return {
+        row[i].strip(): (row[j].strip() if j is not None and j < len(row) else "")
+        for row in values[1:] if i < len(row) and row[i].strip()
+    }
 
 
 def read_gifts_log(spreadsheet, today):
@@ -665,13 +688,13 @@ def check_email_source(bq, merged_rows):
 def fill_blank_emails(bq, merged_rows):
     """Fill email from BigQuery where the Sheet has none. Mutates merged_rows.
 
-    Rows whose first_name is DELETED are skipped: BigQuery still holds emails for
+    Rows marked DELETED or do_not_contact are skipped: BigQuery still holds emails for
     deleted accounts and they must not be written back. Logs counts and user_ids
     only, never emails.
     """
     blank = [
         r for r in merged_rows
-        if not r["email"].strip() and r["first_name"].strip().upper() != "DELETED"
+        if not r["email"].strip() and not is_deleted(r) and not is_flagged(r)
     ]
     if not blank:
         print("  Emails: no blank rows to fill")
@@ -793,7 +816,7 @@ def build_slack_message(merged_rows, today, brand="goatbox", sheet_url=SHEET_URL
             f":snowflake: Cold: {counts['Cold']} | "
             f":black_square_button: Inactive: {counts['Inactive']}"
         ),
-        f"Total {label} VIPs: {len(live)}" + (f" (excludes {n_excluded} deleted or creator)" if n_excluded else ""),
+        f"Total {label} VIPs: {len(live)}" + (f" (excludes {n_excluded} do-not-contact or creator)" if n_excluded else ""),
         "",
         (
             f"*Needs attention ({lists['n_never_contacted']} never contacted, then last contact "
@@ -931,7 +954,7 @@ def print_dry_run_summary(merged_rows, existing_by_uid, today):
         r["user_id"] for r in lists["needs_attention"] + lists["back_on_site"]
         if excluded_from_report(r)
     ]
-    print(f"  DELETED or creator rows in lists: {len(deleted_in_lists)}")
+    print(f"  Do-not-contact or creator rows in lists: {len(deleted_in_lists)}")
 
 
 # --- Main ---
@@ -962,7 +985,7 @@ def read_tab(spreadsheet, brand):
     }
 
 
-def merge_rows(brand, bq_rows, existing_by_uid, moved_in, gift_totals, today):
+def merge_rows(brand, bq_rows, existing_by_uid, moved_in, gift_totals, blocked, today):
     """Merge one brand's BigQuery rows with its Sheet rows. Returns (rows, bad_contact_uids).
 
     moved_in is the set of user_ids whose Sheet values came from the other brand's tab.
@@ -1001,6 +1024,10 @@ def merge_rows(brand, bq_rows, existing_by_uid, moved_in, gift_totals, today):
             if col in ("first_name", "last_name"):
                 row[col] = row[col].strip()
 
+        row[DNC_COL] = do_not_contact(uid, bq_row.get("closed_by"), blocked, row["first_name"])
+        if row[DNC_COL]:
+            row["voucher_usd"] = ""
+
         # Freya cols: NEVER overwrite. New VIPs get relationship_stage="new", rest blank.
         # A row moved from the other tab is not new: it keeps every Freya value.
         for col in FREYA_COLS:
@@ -1025,8 +1052,8 @@ def merge_rows(brand, bq_rows, existing_by_uid, moved_in, gift_totals, today):
         row.update(compute_scores(row, today))
         merged_rows.append(row)
 
-    # Sort ascending by hot_cold_score so coldest VIPs appear first in Sheet
-    merged_rows.sort(key=lambda r: float(r.get("hot_cold_score") or 0))
+    # Coldest VIPs first in the Sheet, do-not-contact rows last
+    merged_rows.sort(key=lambda r: (is_flagged(r), float(r.get("hot_cold_score") or 0)))
     return merged_rows, bad_contact_dates
 
 
@@ -1067,6 +1094,28 @@ def write_tab(ws, output):
     except Exception as exc:
         return f"clearing old rows below it failed ({', '.join(leftovers)}): {exc}"
     return ""
+
+
+def shade_flagged_rows(spreadsheet, ws, brand):
+    """Add one conditional format that shades do_not_contact rows red. Adds it once: a rule
+    with the same formula is left alone, and other rules are not touched."""
+    col = col_letter(brand_columns(brand).index(DNC_COL) + 1)
+    formula = f'=LEFT(${col}1,3)="YES"'
+    meta = spreadsheet.fetch_sheet_metadata(
+        params={"fields": "sheets(properties.sheetId,conditionalFormats)"}
+    )
+    for sheet in meta.get("sheets", []):
+        if sheet["properties"].get("sheetId", 0) == ws.id and formula in json.dumps(
+            sheet.get("conditionalFormats", []), ensure_ascii=False
+        ).replace('\\"', '"'):
+            return
+    spreadsheet.batch_update({"requests": [{"addConditionalFormatRule": {"index": 0, "rule": {
+        "ranges": [{"sheetId": ws.id}],
+        "booleanRule": {
+            "condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": formula}]},
+            "format": {"backgroundColor": {"red": 0.96, "green": 0.78, "blue": 0.76}},
+        },
+    }}}]})
 
 
 def tab_output(brand, rows, tab):
@@ -1153,21 +1202,25 @@ def main():
     try:
         tabs = {brand: read_tab(spreadsheet, brand) for brand in BRANDS}
         gift_totals, gift_rows = read_gifts_log(spreadsheet, today)
-        blocked_ids = read_blocked_ids(spreadsheet)
+        blocked = read_blocked(spreadsheet)
     except Exception as exc:
         msg = f"Sheet read failed, nothing written: {exc}"
         print(msg, file=sys.stderr)
         post_error(slack, msg)
         sys.exit(1)
 
-    # Blocked accounts leave the roster like any other dropout: off the tab and the Heat
-    # Report, row kept in the Roster archive.
-    print(f"  '{BLOCKED_TAB}': {len(blocked_ids)} user_ids")
+    # A flagged account already on a tab keeps its row. One that is not on a tab is not
+    # added: it was archived earlier, or was blocked before it became a VIP.
+    print(f"  '{BLOCKED_TAB}': {len(blocked)} user_ids")
+    on_a_tab = {uid for tab in tabs.values() for uid in tab["existing"]}
     for brand in BRANDS:
-        removed = [r["user_id"] for r in bq_rows[brand] if r["user_id"] in blocked_ids]
-        bq_rows[brand] = [r for r in bq_rows[brand] if r["user_id"] not in blocked_ids]
-        if removed:
-            print(f"  [{BRANDS[brand]['label']}] blocked, left off the roster: {', '.join(removed)}")
+        left_off = [
+            r["user_id"] for r in bq_rows[brand]
+            if (r["user_id"] in blocked or r["closed_by"]) and r["user_id"] not in on_a_tab
+        ]
+        bq_rows[brand] = [r for r in bq_rows[brand] if r["user_id"] not in left_off]
+        if left_off:
+            print(f"  [{BRANDS[brand]['label']}] closed or blocked, not added: {', '.join(left_off)}")
 
     gb_tab, hr_tab = tabs["goatbox"], tabs["herorips"]
     for brand, tab in tabs.items():
@@ -1209,10 +1262,10 @@ def main():
     # --- 4. Merge BQ data with existing Sheet rows ---
     merged = {}
     merged["goatbox"], bad_gb = merge_rows(
-        "goatbox", bq_rows["goatbox"], gb_tab["existing"], set(), gift_totals, today,
+        "goatbox", bq_rows["goatbox"], gb_tab["existing"], set(), gift_totals, blocked, today,
     )
     merged["herorips"], bad_hr = merge_rows(
-        "herorips", bq_rows["herorips"], hr_existing, moved_in, gift_totals, today,
+        "herorips", bq_rows["herorips"], hr_existing, moved_in, gift_totals, blocked, today,
     )
     bad_contact_dates = bad_gb + bad_hr
     if bad_contact_dates:
@@ -1257,6 +1310,9 @@ def main():
     )
 
     for brand, rows in merged.items():
+        flagged = [f"{r['user_id']} ({r[DNC_COL]})" for r in rows if is_flagged(r)]
+        print(f"  [{BRANDS[brand]['label']}] do not contact: {len(flagged)}"
+              + (f": {', '.join(flagged)}" if flagged else ""))
         n_up = sum(1 for r in rows if r["_tier_move"] == "up")
         n_down = sum(1 for r in rows if r["_tier_move"] == "down")
         print(f"  [{BRANDS[brand]['label']}] tier moves since last run: {n_up} up, {n_down} down")
@@ -1343,6 +1399,11 @@ def main():
             post_error(slack, msg)
             sys.exit(1)
         tab_ids[brand] = ws.id
+        # Color only: a failure here must not stop the refresh.
+        try:
+            shade_flagged_rows(spreadsheet, ws, brand)
+        except Exception as exc:
+            print(f"  WARNING: red shading not set on the {label} tab: {exc}", file=sys.stderr)
         print(f"  {label} tab updated.")
 
     # --- 6. Post one heat summary per brand to Slack #vip, GOATbox first ---
