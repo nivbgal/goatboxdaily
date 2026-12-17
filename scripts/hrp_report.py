@@ -15,8 +15,10 @@ Definitions
 - APD (average purchase days): distinct UTC days with a purchase, averaged over every
   HRP payer up to the report date.
 - Packs per payer: packs opened (boxes_opened_count) by paying users, divided by them.
-- Retention: Quentin's definition, as in the GBX report. Registered in a Mon-Sun UTC
-  week; week 0 = active on days 1-6 after registering, week 1 = 7-13, week 2 = 14-20.
+- Retention: Quentin's windows, as in the GBX report: W0 = active on days 1-6 after
+  registering, W1 = 7-13, W2 = 14-20. The cohort rolls daily (Niv, 2026-12-17): the latest
+  7 registration days (UTC) whose window has finished by the report date, so W0 covers
+  registrations 12 to 6 days before it, W1 19 to 13, W2 26 to 20.
 - Returning players and payers (Niv, 2026-12-06): yesterday's logged-in users split into
   new (registered that day) and returning (registered earlier), returning by days since
   signup, past payers (first purchase before the day) who logged in and who bought again,
@@ -285,13 +287,14 @@ try:
         GROUP BY 1 ORDER BY rev DESC
     """)
 
-    # Retention by registration week, for all registrants and for payers.
+    # Retention by rolling 7-day registration cohort, for all registrants and for payers.
     retention = q(f"""
         WITH reg AS (
           SELECT user_id, DATE(MIN(event_timestamp)) rd
           FROM `{PROJECT}.flat_registration_events`
           WHERE {not_internal()} GROUP BY 1
-          HAVING rd <= DATE 'DATE_FILTER'
+          HAVING rd BETWEEN DATE_SUB(DATE 'DATE_FILTER', INTERVAL 26 DAY)
+                        AND DATE_SUB(DATE 'DATE_FILTER', INTERVAL 6 DAY)
         ),
         payers AS (
           SELECT DISTINCT user_id FROM `{PROJECT}.flat_purchase_events`
@@ -310,7 +313,7 @@ try:
             AND DATE(e.event_timestamp) BETWEEN DATE '{LAUNCH}' AND DATE 'DATE_FILTER'
         ),
         u AS (
-          SELECT r.user_id, DATE_TRUNC(r.rd, WEEK(MONDAY)) wk,
+          SELECT r.user_id, DIV(DATE_DIFF(DATE 'DATE_FILTER', r.rd, DAY) - 6, 7) n,
                  r.user_id IN (SELECT user_id FROM payers) is_payer,
                  LOGICAL_OR(DATE_DIFF(a.d, r.rd, DAY) BETWEEN 1 AND 6)   q0,
                  LOGICAL_OR(DATE_DIFF(a.d, r.rd, DAY) BETWEEN 7 AND 13)  q1,
@@ -318,13 +321,10 @@ try:
           FROM reg r LEFT JOIN act a USING (user_id)
           GROUP BY 1, 2, 3
         )
-        SELECT wk, COUNT(*) regs, COUNTIF(q0) w0, COUNTIF(q1) w1, COUNTIF(q2) w2,
+        SELECT n, COUNT(*) regs, COUNTIF(q0) w0, COUNTIF(q1) w1, COUNTIF(q2) w2,
                COUNTIF(is_payer) payers, COUNTIF(is_payer AND q0) pw0,
-               COUNTIF(is_payer AND q1) pw1, COUNTIF(is_payer AND q2) pw2,
-               DATE_ADD(wk, INTERVAL 12 DAY) <= DATE 'DATE_FILTER' w0_done,
-               DATE_ADD(wk, INTERVAL 19 DAY) <= DATE 'DATE_FILTER' w1_done,
-               DATE_ADD(wk, INTERVAL 26 DAY) <= DATE 'DATE_FILTER' w2_done
-        FROM u GROUP BY wk ORDER BY wk DESC
+               COUNTIF(is_payer AND q1) pw1, COUNTIF(is_payer AND q2) pw2
+        FROM u GROUP BY n
     """)
 except Exception as e:
     send_error(f"BigQuery failed:\n```{e}```")
@@ -442,14 +442,16 @@ def ret(row, n, payers_only):
     return f"*{kept / base * 100:.0f}%* ({kept} of {base})" if base else "n/a"
 
 lines += ["", "*Retention* · W0 days 1-6, W1 days 7-13, W2 days 14-20 after registering", ""]
+cohorts = {int(r["n"]): r for r in retention}
 for n in (0, 1, 2):
-    done = [r for r in retention if r[f"w{n}_done"]]
-    if not done:
-        lines.append(f"• *W{n}* · no finished registration week yet")
+    last = datetime.date.fromisoformat(DATE) - datetime.timedelta(days=6 + 7 * n)
+    first = last - datetime.timedelta(days=6)
+    r = cohorts.get(n)
+    if not r:
+        lines.append(f"• *W{n}* · no registrations {first:%b} {first.day} to {last:%b} {last.day}")
         continue
-    r = done[0]
-    lines.append(f"• *W{n}* · week of {r['wk']:%b} {r['wk'].day} · all registrants {ret(r, n, False)} · "
-                 f"payers {ret(r, n, True)}")
+    lines.append(f"• *W{n}* · registered {first:%b} {first.day} to {last:%b} {last.day} · "
+                 f"all registrants {ret(r, n, False)} · payers {ret(r, n, True)}")
 
 # Product mix
 lines += ["", "*Revenue by Product* (yesterday)", ""]
