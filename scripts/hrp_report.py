@@ -5,11 +5,18 @@ report. Metrics follow Quentin's HRP asks (2026-11-05): onboarding funnel, ARPPU
 CAC, W0/W1/W2, APD and packs per payer.
 
 Definitions
-- Net revenue: completed purchases minus settled USD refunds, same as the GBX report.
-- Gross to net (Niv, 2026-12-07): gross = completed purchases that day; refunds = USD refunds
-  that settled that day, whatever day the refunded purchase was made, so net can go below zero.
-  The line names the refund count, users, original purchase dates, and any amount refunded
-  above the original purchase (card and Google Pay refunds include a fee on top).
+- Gross revenue: completed purchases that day (Quentin, 2026-12-24).
+- WDs requested: withdrawals requested that day, whatever happened to them later.
+- WDs approved: withdrawals released for payout that day (status moved to PROCESSING), whatever
+  day they were requested. A payout that came back to the player's balance is left out.
+  Both WD figures use amount_gross, the Credits that leave the balance before the payout fee.
+- Claims: cards claimed for shipping that day, at card value. Shipping fees are left out.
+- Net revenue (Quentin, 2026-12-24): gross minus WDs approved minus claims. It can go below zero.
+  Same formula and figures as Klaudia's daily KPI post in #monetization.
+- Gross margin: net revenue / gross revenue.
+- Refunds: USD refunds that settled that day, whatever day the refunded purchase was made. They
+  are not part of net revenue, so they get their own line: count, users, original purchase
+  dates, and any amount above the original purchase (card and Google Pay refunds include a fee).
 - ARPPU: gross / payers for the day. Refunds belong to earlier days' payers, so they are left out.
 - CVR: payers / DAU for the day; registration to payer conversion lives in the funnel.
 - APD (average purchase days): distinct UTC days with a purchase, averaged over every
@@ -112,6 +119,30 @@ try:
           FROM `{PROJECT}.flat_payment_refunded`
           WHERE {WINDOW} AND status = 'succeeded' AND currency = 'USD' AND {not_internal()} GROUP BY 1
         ),
+        wd AS (
+          SELECT withdrawal_id, user_id, requested_date, amount_gross, coins_restored
+          FROM `{PROJECT}.withdrawal_fact`
+          WHERE brand = '{BRAND}' AND {not_internal()}
+        ),
+        wd_req AS (
+          SELECT requested_date d, COUNT(*) n, COUNT(DISTINCT user_id) users, SUM(amount_gross) usd
+          FROM wd GROUP BY 1
+        ),
+        released AS (
+          SELECT withdrawal_id, DATE(MIN(event_timestamp)) d
+          FROM `{PROJECT}.flat_withdrawal_events`
+          WHERE event_name = 'withdrawal_status_changed' AND to_status = 'PROCESSING' GROUP BY 1
+        ),
+        wd_app AS (
+          SELECT released.d, COUNT(*) n, COUNT(DISTINCT user_id) users, SUM(amount_gross) usd
+          FROM released JOIN wd USING (withdrawal_id)
+          WHERE NOT wd.coins_restored GROUP BY 1
+        ),
+        claims AS (
+          SELECT DATE(event_timestamp) d, COUNT(*) n, COUNT(DISTINCT user_id) users, SUM(card_value) usd
+          FROM `{PROJECT}.flat_external_claim_placed`
+          WHERE {WINDOW} AND {not_internal()} GROUP BY 1
+        ),
         dau AS (
           SELECT DATE(event_timestamp) d, COUNT(DISTINCT user_id) dau
           FROM `{PROJECT}.flat_login_events`
@@ -139,12 +170,19 @@ try:
         SELECT spine.d AS day,
                IFNULL(pur.payers, 0) payers, IFNULL(pur.txns, 0) txns,
                ROUND(IFNULL(pur.gross, 0), 2) gross, ROUND(IFNULL(ref.refunds, 0), 2) refunds,
-               ROUND(IFNULL(pur.gross, 0) - IFNULL(ref.refunds, 0), 2) net,
+               IFNULL(wd_req.n, 0) wd_req_n, IFNULL(wd_req.users, 0) wd_req_users,
+               ROUND(IFNULL(wd_req.usd, 0), 2) wd_req_usd,
+               IFNULL(wd_app.n, 0) wd_app_n, IFNULL(wd_app.users, 0) wd_app_users,
+               ROUND(IFNULL(wd_app.usd, 0), 2) wd_app_usd,
+               IFNULL(claims.n, 0) claims_n, IFNULL(claims.users, 0) claims_users,
+               ROUND(IFNULL(claims.usd, 0), 2) claims_usd,
+               ROUND(IFNULL(pur.gross, 0) - IFNULL(wd_app.usd, 0) - IFNULL(claims.usd, 0), 2) net,
                IFNULL(dau.dau, 0) dau, IFNULL(reg.regs, 0) regs,
                IFNULL(packs.packs, 0) packs, IFNULL(packs.openers, 0) openers,
                IFNULL(payer_packs.packs, 0) payer_packs
         FROM spine
         LEFT JOIN pur USING (d) LEFT JOIN ref USING (d) LEFT JOIN dau USING (d)
+        LEFT JOIN wd_req USING (d) LEFT JOIN wd_app USING (d) LEFT JOIN claims USING (d)
         LEFT JOIN reg USING (d) LEFT JOIN packs USING (d) LEFT JOIN payer_packs USING (d)
         ORDER BY day
     """)
@@ -340,10 +378,10 @@ net, payers, txns, dau = float(today["net"]), int(today["payers"]), int(today["t
 gross, ref_usd = float(today["gross"]), float(today["refunds"])
 arppu_7d = sum(float(r["gross"]) for r in trend) / max(1, sum(int(r["payers"]) for r in trend))
 
-def gross_to_net():
-    """One line: gross, what came off it, and net."""
+def refunds_line():
+    """Refunds settled on the report day. Net revenue does not subtract them."""
     if not ref_usd:
-        return f"*Gross to net* · {usd(gross)} gross · no refunds settled · {usd(net)} net"
+        return "*Refunds* · none settled"
     users = len({r["user_id"] for r in refunds})
     days = sorted({r["orig_day"] for r in refunds if r["orig_day"]})
     fmt = lambda d: d.strftime("%b %-d")
@@ -352,14 +390,25 @@ def gross_to_net():
     matched = [r for r in refunds if r["orig_usd"] is not None]
     extra = sum(float(r["amount"]) - float(r["orig_usd"]) for r in matched)
     extra_txt = f", incl. {usd(extra)} above the original purchase amounts" if extra >= 0.01 else ""
-    return (f"*Gross to net* · {usd(gross)} gross − {usd(ref_usd)} refunds "
-            f"({plural(len(refunds), 'refund')} to {plural(users, 'user')}{when}{extra_txt}) = *{usd(net)}* net")
+    return (f"*Refunds* · {usd(ref_usd)}, not taken off net revenue "
+            f"({plural(len(refunds), 'refund')} to {plural(users, 'user')}{when}{extra_txt})")
+
+def flow(label, key, word):
+    """One money-out figure with its count and users, e.g. WDs approved · $50.00 (2 WDs, 1 user)."""
+    n = int(today[f"{key}_n"])
+    detail = f" ({plural(n, word)}, {plural(int(today[f'{key}_users']), 'user')})" if n else ""
+    return f"*{label}* · {usd(today[f'{key}_usd'])}{detail}"
+
+gross_7d, net_7d = (sum(float(r[k]) for r in trend) for k in ("gross", "net"))
 
 lines = [
     f"\U0001f9b8 *HeroRips Daily Report — {DATE}*",
     "",
-    f"*{usd(net)}* net revenue{delta(net, avg('net'))}  ·  *{txns}* txns  ·  *{payers}* payers{delta(payers, avg('payers'))}",
-    gross_to_net(),
+    f"*{usd(gross)}* gross revenue{delta(gross, avg('gross'))}  ·  *{txns}* txns  ·  *{payers}* payers{delta(payers, avg('payers'))}",
+    f"{flow('WDs requested', 'wd_req', 'WD')}  ·  {flow('WDs approved', 'wd_app', 'WD')}  ·  {flow('Claims', 'claims', 'card')}",
+    f"*{usd(net)}* net revenue, gross − WDs approved − claims (7d avg {usd(avg('net'))})  ·  "
+    f"*{pct(net, gross)}* gross margin, net / gross (7d {pct(net_7d, gross_7d)})",
+    refunds_line(),
     f"*{usd(gross / payers) if payers else 'n/a'}* ARPPU, gross (7d {usd(arppu_7d)})  ·  "
     f"*{pct(payers, dau)}* CVR (payers / DAU)  ·  *{dau}* DAU{delta(dau, avg('dau'))}",
     f"*CAC* · n/a, HRP ad spend isn't connected to BigQuery yet",
@@ -388,7 +437,7 @@ lines.append("_A step counts if the user reached it by the end of the report day
 
 # Payer economics
 lt_payers = int(lifetime["payers"] or 0)
-lt_net = float(lifetime["gross"] or 0) - float(lifetime["refunds"] or 0)
+lt_rev = float(lifetime["gross"] or 0) - float(lifetime["refunds"] or 0)  # gross less refunds, not net revenue
 packs_7d = sum(int(r["payer_packs"]) for r in trend)
 payer_days_7d = sum(int(r["payers"]) for r in trend)
 lines += ["", "*Payer Economics*", ""]
@@ -399,8 +448,8 @@ lines.append(f"• *APD* (avg purchase days per payer) · {ratio(int(lifetime['p
              f"{int(lifetime['multi_day'] or 0)} of {lt_payers} payers bought on 2+ days")
 lines.append(f"• *Purchases per payer* · {ratio(txns, payers)} yesterday · "
              f"{ratio(int(lifetime['txns'] or 0), lt_payers)} lifetime")
-lines.append(f"• *Lifetime* · {usd(lt_net)} net from {plural(lt_payers, 'payer')} · "
-             f"{usd(lt_net / lt_payers) if lt_payers else 'n/a'} LTV per payer")
+lines.append(f"• *Lifetime* · {usd(lt_rev)} gross after refunds from {plural(lt_payers, 'payer')} · "
+             f"{usd(lt_rev / lt_payers) if lt_payers else 'n/a'} LTV per payer")
 lines.append(f"• *Packs opened* · {int(today['packs']):,} by {plural(int(today['openers']), 'user')} yesterday"
              f"{delta(int(today['packs']), avg('packs'))}")
 
